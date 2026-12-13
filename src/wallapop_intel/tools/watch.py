@@ -15,7 +15,6 @@ from wallapop_intel.models import (
     WatchTargetInput,
 )
 from wallapop_intel.tools.common import fail
-from wallapop_intel.watchlist import run_snapshot
 
 _LOCAL_ADD = {
     "readOnlyHint": False,
@@ -137,6 +136,8 @@ def register(mcp: FastMCP) -> None:
                     summary="La watchlist está vacía. Usa wp_watchlist_add con kind=item o kind=keyword.",
                     entries=[],
                 )
+            # Import diferido: watchlist importa tools.common, y un import a nivel de módulo cierra el ciclo.
+            from wallapop_intel.watchlist import run_snapshot
             report, alerts = await run_snapshot(client(), store())
             lines = [
                 f"- {'🔔 ' if a['new'] else ''}{a['kind']}:{a['key']} → {a['title']} ({a['item_id']}) "
