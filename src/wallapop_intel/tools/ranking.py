@@ -8,7 +8,7 @@ from wallapop_intel.context import client
 from wallapop_intel.insights import apply_engagement, engagement
 from wallapop_intel.models import ItemIdInput, MetricsResponse, RankInput, RankResponse
 from wallapop_intel.normalize import to_card
-from wallapop_intel.tools.common import bullets, cards_from_search, fail, snapshot_card
+from wallapop_intel.tools.common import bullets, cards_from_search, detail_note, enrich_with_details, fail, snapshot_card
 
 _READ = {
     "readOnlyHint": True,
@@ -96,15 +96,11 @@ def register(mcp: FastMCP) -> None:
                 cursor=params.cursor,
             )
             cards, _cursor = cards_from_search(payload, params.timeframe.value, params.limit)
-            enriched = []
-            for index, card in enumerate(cards):
-                if index < params.detail_cap:
-                    raw = await client().get_item(card.id)
-                    rich = apply_engagement(to_card(raw))
-                    snapshot_card(rich, params.keywords, rich.metrics_method, rich.reliability)
-                    enriched.append(rich)
-                else:
-                    enriched.append(card)
+            enriched, stats = await enrich_with_details(
+                cards,
+                params.detail_cap,
+                on_detail=lambda rich: snapshot_card(rich, params.keywords, rich.metrics_method, rich.reliability),
+            )
             floor = _ORDER.get(params.min_reliability, 0)
             kept = [c for c in enriched if _ORDER.get(c.reliability or "low", 0) >= floor]
             key_name = params.metric.value
@@ -119,8 +115,8 @@ def register(mcp: FastMCP) -> None:
             kept.sort(key=sort_key, reverse=True)
             summary = (
                 f"# Ranking «{params.keywords}» por {key_name}\n\n"
-                f"Fichas reales consultadas: {min(params.detail_cap, len(cards))}. "
-                f"Umbral de fiabilidad: {params.min_reliability}.\n\n"
+                f"Fichas reales consultadas: {stats['ok']} de {stats['requested']}. "
+                f"Umbral de fiabilidad: {params.min_reliability}.{detail_note(stats)}\n\n"
                 + bullets(kept)
             )
             return RankResponse(

@@ -22,7 +22,7 @@ from wallapop_intel.models import (
     WinnersResponse,
 )
 from wallapop_intel.selltime import compute_sell_time
-from wallapop_intel.tools.common import bullets, cards_from_search, fail, snapshot_card
+from wallapop_intel.tools.common import bullets, cards_from_search, enrich_with_details, fail, snapshot_card
 
 _READ = {
     "readOnlyHint": True,
@@ -53,10 +53,10 @@ def register(mcp: FastMCP) -> None:
             MarketResponse. El volumen no es el total de Wallapop, es la muestra pedida.
         """
         try:
+            now = utcnow()  # antes de _sample: la pasada actual no cuenta como previa
+            previous = store().previous_ids(params.keywords, now)
             cards = await _sample(params)
             stats = price_stats(cards)
-            now = utcnow()
-            previous = store().previous_ids(params.keywords, now)
             current_ids = {c.id for c in cards}
             drops = []
             for card in cards:
@@ -105,7 +105,12 @@ def register(mcp: FastMCP) -> None:
                 newest_per_day_estimate=None,
                 price_drops=drops[:10],
                 disappeared=disappeared[:10],
-                note="Sin snapshots previos, price_drops y disappeared salen vacíos. Vuelve a llamar más tarde.",
+                note=(
+                    f"Comparado con la pasada anterior ({len(previous)} anuncios). "
+                    "Posible venta o salida de la muestra, no confirmada."
+                    if previous
+                    else "Sin snapshots previos de esta keyword: price_drops y disappeared salen vacíos. Vuelve a llamar más tarde."
+                ),
             )
         except Exception as exc:
             fail(exc)
@@ -257,19 +262,14 @@ async def _sample(params: MarketInput, detail_cap: int = 0):
     )
     cards, _ = cards_from_search(payload, "any", params.limit)
     if detail_cap:
-        from wallapop_intel.insights import apply_engagement
-        from wallapop_intel.normalize import to_card
-
-        enriched = []
-        for index, card in enumerate(cards):
-            if index < detail_cap:
-                raw = await client().get_item(card.id)
-                rich = apply_engagement(to_card(raw))
-                snapshot_card(rich, params.keywords, rich.metrics_method, rich.reliability)
-                enriched.append(rich)
-            else:
+        enriched, _stats = await enrich_with_details(
+            cards,
+            detail_cap,
+            on_detail=lambda rich: snapshot_card(rich, params.keywords, rich.metrics_method, rich.reliability),
+        )
+        for index, card in enumerate(enriched):
+            if index >= detail_cap or card is cards[index]:
                 snapshot_card(card, params.keywords, "search_listing", "medium")
-                enriched.append(card)
         return enriched
     for card in cards:
         snapshot_card(card, params.keywords, "search_listing", "medium")

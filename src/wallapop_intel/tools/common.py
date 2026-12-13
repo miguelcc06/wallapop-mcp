@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from collections.abc import Callable
 from typing import Any
 
 from fastmcp.exceptions import ToolError
 
 from wallapop_intel.client import WallapopError, extract_cursor, extract_items
-from wallapop_intel.context import store
+from wallapop_intel.context import client, store
 from wallapop_intel.db import utcnow
 from wallapop_intel.insights import apply_engagement
 from wallapop_intel.models import ItemCard, ResponseFormat
@@ -83,3 +86,65 @@ def bullets(cards: list[ItemCard]) -> str:
             extra = f" · {card.views or 0} visitas · {card.favorites or 0} fav"
         lines.append(f"- {card.title} ({card.id}) — {price} — {card.city or 'ubicación n/d'}{extra}")
     return "\n".join(lines) or "_Sin anuncios._"
+
+
+_log = logging.getLogger(__name__)
+DETAIL_CONCURRENCY = 3
+DETAIL_BUDGET_S = 25.0
+
+
+async def enrich_with_details(
+    cards: list[ItemCard],
+    cap: int,
+    *,
+    concurrency: int = DETAIL_CONCURRENCY,
+    budget_s: float = DETAIL_BUDGET_S,
+    on_detail: Callable[[ItemCard], None] | None = None,
+) -> tuple[list[ItemCard], dict[str, int]]:
+    """Pide la ficha de los primeros `cap` anuncios sin que uno roto aborte el resto.
+
+    Un anuncio vendido o borrado (404) o cualquier error puntual deja la tarjeta del
+    listado. Concurrencia acotada y tope de tiempo total: al agotarse se cancelan las
+    fichas pendientes y se devuelve lo conseguido. Conserva el orden de entrada.
+    """
+    gate = asyncio.Semaphore(max(1, concurrency))
+    result = list(cards)
+    stats = {"requested": 0, "ok": 0, "failed": 0, "timed_out": 0}
+
+    async def fetch(index: int) -> None:
+        async with gate:
+            raw = await client().get_item(cards[index].id)
+        rich = apply_engagement(to_card(raw))
+        result[index] = rich
+        if on_detail:
+            on_detail(rich)
+
+    indexes = list(range(min(cap, len(cards))))
+    stats["requested"] = len(indexes)
+    tasks = {asyncio.ensure_future(fetch(i)): i for i in indexes}
+    if tasks:
+        done, pending = await asyncio.wait(tasks, timeout=budget_s)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        stats["timed_out"] = len(pending)
+        for task in done:
+            exc = task.exception()
+            if exc is None:
+                stats["ok"] += 1
+            else:
+                stats["failed"] += 1
+                _log.warning("Ficha %s no disponible: %s", cards[tasks[task]].id, exc)
+    return result, stats
+
+
+def detail_note(stats: dict[str, int]) -> str:
+    skipped = stats["failed"] + stats["timed_out"]
+    if not skipped:
+        return ""
+    return (
+        f" {skipped} de {stats['requested']} fichas no se pudieron leer "
+        f"({stats['failed']} con error o anuncio ya no disponible, {stats['timed_out']} por tiempo); "
+        "se usa el dato del listado."
+    )

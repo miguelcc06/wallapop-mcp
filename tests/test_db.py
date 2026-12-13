@@ -66,3 +66,14 @@ def test_purge_drops_old_snapshots(store: Store) -> None:
     )
     assert store.purge() == 1
     assert store.history(item_id="old") == []
+
+
+def test_previous_ids_only_last_run(store: Store) -> None:
+    def snap(item_id: str, ts: str) -> None:
+        store.add_snapshot({"item_id": item_id, "captured_at": ts, "keyword": "ps5", "title": item_id, "price_amount": 1.0})
+
+    snap("octubre", "2026-10-01T10:00:00Z")
+    snap("a", "2026-12-01T10:00:00Z")
+    snap("b", "2026-12-01T10:03:00Z")
+    found = store.previous_ids("ps5", "2026-12-14T10:00:00Z")
+    assert set(found) == {"a", "b"}

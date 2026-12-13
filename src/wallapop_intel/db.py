@@ -351,7 +351,13 @@ class Store:
         return self._with_cursor(run)
 
     def previous_ids(self, keyword: str, before_iso: str) -> dict[str, dict[str, Any]]:
+        """Anuncios de la última pasada anterior a `before_iso` (no de todo el histórico).
+
+        Una pasada son los snapshots separados por menos de 10 min (misma definición
+        que wp_sell_time). Así «desaparecidos» compara solo contra la pasada anterior.
+        """
         before = parse_ts(before_iso)
+        gap = timedelta(minutes=10)
 
         def run(cur: psycopg.Cursor[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             cur.execute(
@@ -364,7 +370,12 @@ class Store:
                 (keyword.lower(), before),
             )
             found: dict[str, dict[str, Any]] = {}
+            last: datetime | None = None
             for row in cur.fetchall():
+                moment = parse_ts(row["captured_at"])
+                if last is not None and last - moment > gap:
+                    break
+                last = moment
                 public = _public_row(row)
                 found.setdefault(public["item_id"], public)
             return found
