@@ -84,6 +84,10 @@ def legacy_x_signature(method: str, url_path_and_query: str, timestamp_ms: str) 
     return base64.b64encode(digest).decode()
 
 
+_ITEM_CACHE_TTL_S = 20 * 60.0
+_ITEM_CACHE_MAX = 500
+
+
 class TokenBucket:
     def __init__(self, rps: float, min_delay_s: float, jitter_s: float) -> None:
         self.min_interval = max(1.0 / rps, min_delay_s)
@@ -98,7 +102,13 @@ class TokenBucket:
             jitter = random.uniform(0, self.jitter_s) if self.jitter_s else 0.0
             self._next = max(now, self._next) + self.min_interval + jitter
         if delay:
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                # Quien cancela no llegó a enviar la petición: devolver su turno para no
+                # encolar huecos fantasma que retrasan a las demás llamadas concurrentes.
+                self._next = max(time.monotonic(), self._next - self.min_interval - jitter)
+                raise
 
     def defer(self, seconds: float) -> None:
         """No dar turnos nuevos antes de que pasen estos segundos (Retry-After)."""
@@ -116,6 +126,8 @@ class WallapopClient:
         self._client: httpx.AsyncClient | None = None
         self._user_ids: dict[str, str] = {}
         self._item_ids: dict[str, str] = {}
+        self._item_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._item_inflight: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
     async def __aenter__(self) -> WallapopClient:
         await self.open()
@@ -244,6 +256,46 @@ class WallapopClient:
         return data if isinstance(data, dict) else {"data": data}
 
     async def get_item(self, item_id: str) -> dict[str, Any]:
+        return await self._fetch_item(item_id)
+
+    async def get_item_cached(self, item_id: str) -> dict[str, Any]:
+        """Ficha de un anuncio, con caché corta y una sola petición en vuelo por id.
+
+        Varias llamadas concurrentes (p. ej. subagentes) piden los mismos anuncios;
+        el limitador es único, así que repetir peticiones solo alarga la cola.
+        """
+        now = time.monotonic()
+        hit = self._item_cache.get(item_id)
+        if hit and now - hit[0] < _ITEM_CACHE_TTL_S:
+            return hit[1]
+        pending = self._item_inflight.get(item_id)
+        if pending is not None:
+            return await asyncio.shield(pending)
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._item_inflight[item_id] = future
+        try:
+            data = await self._fetch_item(item_id)
+        except BaseException as exc:
+            if not future.done():
+                # Si el dueño se cancela (tope de tiempo), los que esperaban reciben un error
+                # normal y no una cancelación que parecería propia.
+                future.set_exception(
+                    WallapopError(f"Ficha {item_id}: la petición compartida se canceló.")
+                    if isinstance(exc, asyncio.CancelledError)
+                    else exc
+                )
+                future.exception()  # marcada como leída: sin esperadores no hay aviso
+            raise
+        else:
+            future.set_result(data)
+            if len(self._item_cache) >= _ITEM_CACHE_MAX:
+                self._item_cache.pop(next(iter(self._item_cache)))
+            self._item_cache[item_id] = (time.monotonic(), data)
+            return data
+        finally:
+            self._item_inflight.pop(item_id, None)
+
+    async def _fetch_item(self, item_id: str) -> dict[str, Any]:
         data = await self.request_json(f"/items/{item_id}")
         if not isinstance(data, dict) or "id" not in data:
             raise WallapopError(

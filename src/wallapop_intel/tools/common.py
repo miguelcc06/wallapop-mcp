@@ -113,7 +113,7 @@ async def enrich_with_details(
 
     async def fetch(index: int) -> None:
         async with gate:
-            raw = await client().get_item(cards[index].id)
+            raw = await client().get_item_cached(cards[index].id)
         rich = apply_engagement(to_card(raw))
         result[index] = rich
         if on_detail:
@@ -130,7 +130,9 @@ async def enrich_with_details(
             await asyncio.gather(*pending, return_exceptions=True)
         stats["timed_out"] = len(pending)
         for task in done:
-            exc = task.exception()
+            exc = None if task.cancelled() is False and task.exception() is None else (
+                WallapopError("cancelada") if task.cancelled() else task.exception()
+            )
             if exc is None:
                 stats["ok"] += 1
             else:
